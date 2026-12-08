@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+fx9env/
+# journaux generes par les programmes
+fx9_multicam_journal_*.log
+fx9_raw_*.log
+fx9_spy_*.log
+.DS_Store
