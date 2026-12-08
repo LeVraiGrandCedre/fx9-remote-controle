@@ -14,6 +14,7 @@ au mauvais moment peut coûter un plan. Fais d'abord des essais hors tournage.
 - REC / STOP, par caméra ou pour toute une sélection, avec relecture de l'état réel de la caméra (pas de commande envoyée si la caméra est déjà dans l'état voulu).
 - ISO, température de couleur (K), tint, balance des blancs automatique, ND (activation et valeur).
 - Recherche automatique des caméras sur le réseau, noms modifiables d'un clic (retenus par adresse IP).
+- Onglet "Connexions" : utilisateur et mot de passe des caméras, ajout et retrait d'adresses IP, sans toucher au terminal ni au code.
 - Onglet "Réglages" : comparaison côte à côte des réglages des caméras, avec option "différences seulement".
 - Sélection des caméras, ordre des caméras (glisser-déposer, flèches, ordre alphabétique), raccourcis clavier (Espace = REC / STOP de la sélection).
 - Mode partage pour le chef op : une page protégée par un code, avec un gros bouton REC / STOP et l'état des caméras en lecture seule.
@@ -40,12 +41,18 @@ Sans git : télécharger le dépôt en ZIP depuis GitHub (bouton Code, puis Down
 ## Utilisation
 
 ```
-FX9_USER=admin FX9_PASS=motdepasse ~/fx9env/bin/python fx9_multicam.py
+~/fx9env/bin/python fx9_multicam.py
 ```
 
-Puis ouvrir http://127.0.0.1:8765/. Au démarrage, le programme cherche les caméras sur le réseau
-de l'ordinateur (`--scan 192.168.1.0/24` pour un autre réseau, ou une liste d'adresses avec `--no-scan`).
-Les identifiants sont ceux de la page web de la caméra. Sans `FX9_PASS`, le mot de passe est demandé.
+Puis ouvrir http://127.0.0.1:8765/. Au premier lancement, la page s'ouvre sur l'onglet **Connexions** :
+saisir l'utilisateur et le mot de passe de la page web des caméras (ceux du menu Network de la caméra),
+puis ajouter des adresses IP, ou laisser la recherche automatique les trouver. Le programme cherche aussi
+les caméras sur le réseau de l'ordinateur au démarrage (`--scan 192.168.1.0/24` pour un autre réseau,
+`--no-scan` pour ne pas chercher).
+
+Les adresses ajoutées à la main et l'utilisateur sont retenus dans `~/.fx9_multicam.json`. Le mot de passe
+ne l'est que si la case "Retenir" est cochée, sinon il est à ressaisir à chaque lancement. Les variables
+`FX9_USER` et `FX9_PASS` (ou `--user` et `--password`) fonctionnent toujours et passent avant le fichier.
 
 L'application démarre en **lecture seule**. Les commandes ne partent qu'après activation de
 l'interrupteur "Controle" en haut de la page. Chaque commande envoyée est notée dans
@@ -54,7 +61,7 @@ l'interrupteur "Controle" en haut de la page. Chaque commande envoyée est noté
 ### Partager avec le chef op
 
 ```
-FX9_USER=admin FX9_PASS=motdepasse ~/fx9env/bin/python fx9_multicam.py --share
+~/fx9env/bin/python fx9_multicam.py --share
 ```
 
 Le terminal affiche les adresses à donner et un code d'accès (4 chiffres tirés au hasard la première
@@ -78,7 +85,8 @@ premier lancement, ou Réglages Système, Réseau, Pare-feu).
 - Seules quelques méthodes du protocole sont autorisées par le programme (lecture de valeurs, REC / STOP, ISO, balance des blancs, ND, boutons ASSIGN). Formatage, redémarrage, réinitialisation et le reste sont refusés.
 - La page complète n'est servie qu'à l'ordinateur lui-même (127.0.0.1). Les appareils du réseau n'ont accès qu'à la page du chef op, après saisie du code (5 essais ratés bloquent l'appareil 60 secondes).
 - Les échanges sur le réseau local ne sont **pas chiffrés** (HTTP, pas HTTPS). À utiliser sur un réseau de confiance. Ne jamais exposer ce programme sur Internet.
-- Les identifiants des caméras ne sont jamais écrits dans le code : variables d'environnement ou saisie au clavier.
+- Les identifiants des caméras ne sont jamais écrits dans le code. Ils sont saisis dans la page ou donnés par variables d'environnement. Si tu coches "Retenir le mot de passe", il est écrit **en clair** dans `~/.fx9_multicam.json` (fichier lisible par ton utilisateur seulement). Ne coche pas cette case sur un ordinateur partagé.
+- Les adresses et le mot de passe saisis dans la page ne sont jamais renvoyés au navigateur du chef op : l'onglet Connexions et ses commandes sont réservés à l'ordinateur.
 
 ## Le protocole, en bref
 

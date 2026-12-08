@@ -22,7 +22,9 @@ Le bouton "Chercher des cameras" de la page relance la recherche sans redemarrer
 Noms : clique sur le nom d'une camera pour le changer. Les noms sont retenus (par adresse IP)
 dans ~/.fx9_multicam.json
 
-Identifiants : variables FX9_USER / FX9_PASS, sinon le programme demande le mot de passe.
+Identifiants et cameras : onglet "Connexions" de la page (utilisateur, mot de passe, adresses IP des cameras).
+Ils peuvent aussi etre donnes par les variables FX9_USER / FX9_PASS. Les adresses ajoutees a la main et
+l'utilisateur sont retenus dans ~/.fx9_multicam.json ; le mot de passe seulement si tu coches "Retenir".
 Les commandes envoyees sont notees dans fx9_multicam_journal_<date>.log
 
 Securite :
@@ -407,6 +409,7 @@ class Camera:
         self.jobs = queue.Queue()
         self.sv = None
         self.stop = threading.Event()
+        self.hidden = False
         self.thread = threading.Thread(target=self.run, daemon=True, name="cam-" + name)
 
     def snapshot(self):
@@ -430,6 +433,8 @@ class Camera:
             self.stop.wait(3.0)
 
     def session(self):
+        if not self.pwd:
+            raise ConnectionError("mot de passe a saisir (onglet Connexions)")
         self.set_conn("connecting", "")
         ws = open_websocket(self.host, self.user, self.pwd, 5)
         try:
@@ -612,6 +617,10 @@ class Config:
         self.names = {}
         self.pin = ""
         self.secret = ""
+        self.user = ""
+        self.pwd = ""          # seulement si l'utilisateur a coche "retenir le mot de passe"
+        self.cameras = []      # cameras ajoutees a la main
+        self.hidden = []       # cameras retirees de la liste (la recherche automatique les ignore)
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -619,17 +628,47 @@ class Config:
                 self.names = {str(k): str(v) for k, v in data["names"].items()}
             self.pin = str(data.get("share_pin") or "")
             self.secret = str(data.get("secret") or "")
+            self.user = str(data.get("user") or "")
+            self.pwd = str(data.get("password") or "")
+            for key in ("cameras", "hidden"):
+                if isinstance(data.get(key), list):
+                    setattr(self, key, [str(x) for x in data[key]])
         except (OSError, ValueError, AttributeError):
             pass
 
     def _write(self):
+        data = {"names": self.names, "share_pin": self.pin, "secret": self.secret, "user": self.user,
+                "cameras": self.cameras, "hidden": self.hidden}
+        if self.pwd:
+            data["password"] = self.pwd
         tmp = self.path + ".tmp"
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"names": self.names, "share_pin": self.pin, "secret": self.secret}, f, ensure_ascii=False, indent=1)
+            # fichier prive (lecture reservee a l'utilisateur) : il peut contenir le mot de passe des cameras
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
             os.replace(tmp, self.path)
         except OSError:
             pass
+
+    def set_credentials(self, user, pwd, remember):
+        self.user = user
+        self.pwd = pwd if remember else ""
+        self._write()
+
+    def add_host(self, host):
+        if host not in self.cameras:
+            self.cameras.append(host)
+        if host in self.hidden:
+            self.hidden.remove(host)
+        self._write()
+
+    def drop_host(self, host):
+        if host in self.cameras:
+            self.cameras.remove(host)
+        if host not in self.hidden:
+            self.hidden.append(host)
+        self._write()
 
     def set_name(self, host, name):
         if name:
@@ -697,6 +736,14 @@ def local_networks():
         except OSError:
             pass
     return nets
+
+
+def valid_host(value):
+    """Adresse IPv4 d'une camera, avec port facultatif (192.168.1.101 ou 192.168.1.101:8080)."""
+    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?", str(value or "").strip())
+    if not m or any(int(g) > 255 for g in m.groups()[:4]) or (m.group(5) and not 0 < int(m.group(5)) < 65536):
+        return None
+    return str(value).strip()
 
 
 def share_urls(port):
@@ -772,11 +819,11 @@ class Hub:
 
     def snapshot(self):
         return {"t": "snap", "control": self.control, "scan": dict(self.scan),
-                "cams": [c.snapshot() for c in self.cams]}
+                "cams": [c.snapshot() for c in self.cams if not c.hidden]}
 
     def add_camera(self, host, name=None):
         with self.cam_lock:
-            if any(c.host == host for c in self.cams):
+            if any(c.host == host and not c.hidden for c in self.cams):
                 return None
             shown = self.config.names.get(host) or name or default_name(host)
             cam = Camera(len(self.cams), shown, host, self.user, self.pwd, self)
@@ -798,6 +845,8 @@ class Hub:
         try:
             for ip in scan_networks(self.scan_nets, self.scan_port):
                 host = ip if self.scan_port == 80 else "%s:%d" % (ip, self.scan_port)
+                if host in self.config.hidden:
+                    continue
                 if self.add_camera(host):
                     found += 1
                     self.journal("scan", host, "camera trouvee", "")
@@ -806,9 +855,49 @@ class Hub:
         self.scan.update(running=False, found=found)
         self.broadcast(dict(self.scan, t="scan"))
 
+    def cam_by_id(self, cid):
+        cam = self.cams[int(cid)]
+        if cam.hidden:
+            raise IndexError(cid)
+        return cam
+
+    def add_manual(self, host, name=None):
+        """Camera ajoutee a la main (onglet Connexions) : retenue pour les prochains lancements."""
+        if name:
+            self.config.set_name(host, clean_name(name))
+        self.config.add_host(host)
+        cam = self.add_camera(host, clean_name(name) or None)
+        if cam is not None:
+            self.journal("ajout-camera", host, "-", "")
+        return cam
+
+    def remove_camera(self, cid):
+        try:
+            cam = self.cam_by_id(cid)
+        except (ValueError, IndexError, TypeError):
+            return False
+        cam.hidden = True
+        cam.stop.set()
+        self.config.drop_host(cam.host)
+        self.journal("retrait-camera", cam.host, "-", "")
+        self.broadcast({"t": "camdel", "id": cam.id})
+        return True
+
+    def cred_info(self):
+        return {"user": self.user, "has_password": bool(self.pwd), "remember": bool(self.config.pwd)}
+
+    def set_credentials(self, user, pwd, remember):
+        self.user = user
+        if pwd:
+            self.pwd = pwd
+        for c in self.cams:
+            c.user, c.pwd = self.user, self.pwd
+        self.config.set_credentials(user, self.pwd, remember)
+        self.journal("identifiants", "-", "modifies (utilisateur %s)" % user, "")
+
     def rename(self, cid, name):
         try:
-            cam = self.cams[int(cid)]
+            cam = self.cam_by_id(cid)
         except (ValueError, IndexError, TypeError):
             return False
         name = clean_name(name)
@@ -877,14 +966,14 @@ class Hub:
         if target == "all":
             if action not in GROUP_ACTIONS:
                 return 400, {"ok": False, "error": "cette action ne s'applique qu'a une camera"}
-            cams = [c for c in self.cams if c.conn == "online"]
+            cams = [c for c in self.cams if c.conn == "online" and not c.hidden]
             if not cams:
                 return 409, {"ok": False, "error": "aucune camera en ligne"}
         elif isinstance(target, list):
             if action not in GROUP_ACTIONS:
                 return 400, {"ok": False, "error": "cette action ne s'applique qu'a une camera"}
             try:
-                picked = [self.cams[int(i)] for i in dict.fromkeys(target)]
+                picked = [self.cam_by_id(i) for i in dict.fromkeys(target)]
             except (ValueError, IndexError, TypeError):
                 return 400, {"ok": False, "error": "camera inconnue"}
             cams = [c for c in picked if c.conn == "online"]
@@ -892,7 +981,7 @@ class Hub:
                 return 409, {"ok": False, "error": "aucune camera en ligne dans la selection"}
         else:
             try:
-                cams = [self.cams[int(target)]]
+                cams = [self.cam_by_id(target)]
             except (ValueError, IndexError, TypeError):
                 return 400, {"ok": False, "error": "camera inconnue"}
         results, threads = {}, []
@@ -1004,6 +1093,8 @@ class Handler(BaseHTTPRequestHandler):
             self.stream(role)
         elif path == "/api/share" and role == "admin":
             self.send_json(200, self.share_info())
+        elif path == "/api/config" and role == "admin":
+            self.send_json(200, HUB.cred_info())
         else:
             self.send_bytes(404, "text/plain", b"introuvable")
 
@@ -1072,6 +1163,29 @@ class Handler(BaseHTTPRequestHandler):
             HUB.journal("operateur", ip, body.get("action"), "")
             code, out = HUB.run_command("all", body.get("action"), None)
             return self.send_json(code, out)
+        if path == "/api/credentials":
+            user = str(body.get("user") or "").strip()
+            pwd = body.get("password")
+            pwd = pwd if isinstance(pwd, str) else ""
+            if not user or len(user) > 64:
+                return self.send_json(400, {"ok": False, "error": "utilisateur invalide"})
+            if not pwd and not HUB.pwd:
+                return self.send_json(400, {"ok": False, "error": "mot de passe a saisir"})
+            if len(pwd) > 128:
+                return self.send_json(400, {"ok": False, "error": "mot de passe trop long"})
+            HUB.set_credentials(user, pwd, bool(body.get("remember")))
+            return self.send_json(200, dict(HUB.cred_info(), ok=True))
+        if path == "/api/camera/add":
+            host = valid_host(body.get("host"))
+            if not host:
+                return self.send_json(400, {"ok": False, "error": "adresse invalide (exemple : 192.168.1.101)"})
+            if HUB.add_manual(host, body.get("name")) is None:
+                return self.send_json(409, {"ok": False, "error": "cette camera est deja dans la liste"})
+            return self.send_json(200, {"ok": True})
+        if path == "/api/camera/remove":
+            if not HUB.remove_camera(body.get("cam")):
+                return self.send_json(400, {"ok": False, "error": "camera inconnue"})
+            return self.send_json(200, {"ok": True})
         if path == "/api/share":
             if not SHARE["listening"]:
                 return self.send_json(409, {"ok": False, "error": "partage non demarre (option --share)"})
@@ -1234,7 +1348,16 @@ body.op #allrec:disabled{opacity:.35}
 .ab.pressed{background:#2a2415}
 #padrec{width:100%;font-size:clamp(28px,6vw,64px);font-weight:800;letter-spacing:3px;padding:3vh 10px;border-radius:18px}
 #padrec:not(.rec){background:#f2f2f2;color:#111;border-color:#fff}
-body.op #tabs button[data-view=pad]{display:none}
+body.op #tabs button[data-view=pad],body.op #tabs button[data-view=conn]{display:none}
+#conn{padding:14px;display:flex;flex-direction:column;gap:12px;max-width:820px}
+#conn h2{font-size:15px;margin:10px 0 0}
+#conn .frow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#conn input[type=text],#conn input[type=password]{background:var(--card);border:1px solid var(--line);color:var(--txt);padding:8px 10px;border-radius:8px;font:inherit;min-width:0}
+#conn .chk{display:flex;gap:8px;align-items:flex-start;color:var(--dim);font-size:13px}
+#ctable{border-collapse:collapse;width:100%}
+#ctable td{padding:7px 8px;border-bottom:1px solid var(--line)}
+#ctable td.err{color:var(--dim);font-size:12px}
+#cnote.bad{color:var(--warn)}
 #cmp{padding:14px}
 .cmpbar{display:flex;gap:16px;align-items:center;margin-bottom:10px}
 .cmpwrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--card)}
@@ -1253,7 +1376,7 @@ body.op #tabs button[data-view=pad]{display:none}
 <body>
 <header>
   <h1>FX9 Multicam</h1>
-  <span class="seg" id="tabs"><button data-view="cams" class="on">Cameras</button><button data-view="pad">Boutons</button><button data-view="cmp">Reglages</button></span>
+  <span class="seg" id="tabs"><button data-view="cams" class="on">Cameras</button><button data-view="pad">Boutons</button><button data-view="cmp">Reglages</button><button data-view="conn">Connexions</button></span>
   <div id="summary">connexion...</div>
   <span class="hint" id="hint2" hidden><span class="kbd">Espace</span> REC / STOP &nbsp; <span class="kbd">1</span>-<span class="kbd">9</span> <span class="kbd">0</span> boutons ASSIGN 1 a 10 sur toutes les cameras</span>
   <span class="hint" id="hint1"><span class="kbd">Espace</span> REC / STOP de la selection &nbsp; <span class="kbd">1</span>-<span class="kbd">9</span> choisir une camera &nbsp; <span class="kbd">A</span> toutes</span>
@@ -1272,6 +1395,25 @@ body.op #tabs button[data-view=pad]{display:none}
   <button id="padrec" class="rec" disabled>REC selection</button>
   <div class="note">Un appui sur un bouton ASSIGN est envoye a toutes les cameras en ligne de la liste ci-dessus (clic sur un nom pour l'inclure ou l'exclure).
     Clavier : touches 1 a 9 et 0 (= bouton 10), Espace = REC / STOP.</div>
+</section>
+<section id="conn" hidden>
+  <h2>Identifiants des cameras</h2>
+  <div class="note">Ceux de la page web de la camera (menu Network, acces par mot de passe). Les memes pour toutes les cameras.</div>
+  <div class="frow">
+    <label>Utilisateur <input id="cuser" type="text" autocomplete="off" spellcheck="false" size="14"></label>
+    <label>Mot de passe <input id="cpwd" type="password" autocomplete="off" size="18"></label>
+    <button id="csave">Enregistrer</button>
+  </div>
+  <label class="chk"><input type="checkbox" id="cremember"><span>Retenir le mot de passe sur cet ordinateur (fichier prive dans ton dossier personnel, non chiffre). Sinon il faut le ressaisir a chaque lancement.</span></label>
+  <div class="note" id="cnote"></div>
+  <h2>Cameras</h2>
+  <table id="ctable"></table>
+  <div class="frow">
+    <input id="chost" type="text" placeholder="Adresse IP, ex. 192.168.1.101" autocomplete="off" spellcheck="false" size="24">
+    <input id="cname" type="text" placeholder="Nom (facultatif)" autocomplete="off" size="16">
+    <button id="cadd">Ajouter</button>
+    <button id="cscan">Chercher sur le reseau</button>
+  </div>
 </section>
 <section id="cmp" hidden>
   <div class="cmpbar">
@@ -1580,6 +1722,7 @@ function paintAll(){
   $('#lockbox').classList.toggle('on', S.control);
   const online = Object.values(S.cams).filter(c => c.conn === 'online').length;
   updateGlobal();
+  paintConn();
 }
 
 let padCamsHtml = '', padBtnsHtml = '';
@@ -1661,6 +1804,7 @@ function mark(id){
 function handle(m){
   if (m.t === 'snap') { S.control = m.control; S.scan = m.scan || S.scan; S.cams = {}; m.cams.forEach(c => S.cams[c.id] = c); paintAll(); return; }
   if (m.t === 'cam') { S.cams[m.cam.id] = m.cam; paint(m.cam.id); paintAll(); return; }
+  if (m.t === 'camdel') { delete S.cams[m.id]; const el = document.getElementById('cam' + m.id); if (el) el.remove(); paintAll(); return; }
   if (m.t === 'scan') {
     const was = S.scan.running; S.scan = m; summary();
     if (was && !m.running) {
@@ -1763,15 +1907,59 @@ function paintCmp(){
 }
 function setView(v){
   VIEW = v;
-  $('#grid').hidden = v !== 'cams'; $('#cmp').hidden = v !== 'cmp'; $('#pad').hidden = v !== 'pad';
-  LS.set('fx9view', v);
+  $('#grid').hidden = v !== 'cams'; $('#cmp').hidden = v !== 'cmp'; $('#pad').hidden = v !== 'pad'; $('#conn').hidden = v !== 'conn';
+  if (v !== 'conn') LS.set('fx9view', v);
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === v));
   if (v === 'cmp') paintCmp();
-  $('#hint1').hidden = v === 'pad'; $('#hint2').hidden = v !== 'pad';
+  $('#hint1').hidden = v === 'pad' || v === 'conn'; $('#hint2').hidden = v !== 'pad';
+  if (v === 'conn') { connHtml = ''; paintConn(); loadConn(); }
   if (v === 'pad') { padCamsHtml = padBtnsHtml = ''; paintPad(); }
 }
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('button[data-view]'); if (b) setView(b.dataset.view); });
 $('#onlydiff').addEventListener('change', paintCmp);
+
+// ---- onglet Connexions : identifiants et adresses des cameras
+let connHtml = '', retireId = null, retireTimer = null;
+function paintConn(){
+  if (OP || VIEW !== 'conn') return;
+  const html = ordered().map(c => '<tr><td>' + esc(c.name) + '</td><td>' + esc(c.host) + '</td><td><span class="dot ' + c.conn + '"></span> ' +
+    (c.conn === 'online' ? 'en ligne' : c.conn === 'connecting' ? 'connexion...' : 'hors ligne') + '</td><td class="err">' + (c.conn === 'online' ? '' : esc(c.error || '')) +
+    '</td><td><button data-rm="' + c.id + '">' + (retireId === c.id ? 'Confirmer' : 'Retirer') + '</button></td></tr>').join('') ||
+    '<tr><td class="err">Aucune camera. Ajoute une adresse ou lance la recherche.</td></tr>';
+  if (html !== connHtml) { connHtml = html; $('#ctable').innerHTML = html; }
+}
+async function loadConn(){
+  if (OP) return;
+  try {
+    const j = await (await fetch('/api/config')).json();
+    if (document.activeElement !== $('#cuser')) $('#cuser').value = j.user || '';
+    $('#cremember').checked = !!j.remember;
+    const n = $('#cnote');
+    n.textContent = j.has_password ? 'Mot de passe renseigne. Laisse le champ vide pour le garder, ou saisis-en un nouveau.' : 'Mot de passe non renseigne : les cameras ne peuvent pas se connecter.';
+    n.classList.toggle('bad', !j.has_password);
+    return j;
+  } catch (e) {}
+}
+$('#csave').addEventListener('click', async () => {
+  const r = await post('/api/credentials', {user: $('#cuser').value, password: $('#cpwd').value, remember: $('#cremember').checked});
+  if (r.status === 200) { $('#cpwd').value = ''; toast('Identifiants enregistres', true); loadConn(); }
+  else toast(r.body.error || 'Enregistrement impossible', false);
+});
+$('#cadd').addEventListener('click', async () => {
+  const r = await post('/api/camera/add', {host: $('#chost').value, name: $('#cname').value});
+  if (r.status === 200) { $('#chost').value = ''; $('#cname').value = ''; toast('Camera ajoutee', true); }
+  else toast(r.body.error || 'Ajout impossible', false);
+});
+$('#chost').addEventListener('keydown', e => { if (e.key === 'Enter') $('#cadd').click(); });
+$('#cscan').addEventListener('click', () => $('#scan').click());
+$('#ctable').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-rm]'); if (!b) return;
+  const id = +b.dataset.rm;
+  if (retireId !== id) { retireId = id; clearTimeout(retireTimer); retireTimer = setTimeout(() => { retireId = null; connHtml = ''; paintConn(); }, 3000); connHtml = ''; paintConn(); return; }
+  retireId = null; clearTimeout(retireTimer);
+  const r = await post('/api/camera/remove', {cam: id});
+  if (r.status === 200) toast('Camera retiree de la liste', true); else toast('Retrait impossible', false);
+});
 $('#padcams').addEventListener('click', e => {
   const b = e.target.closest('button[data-id]'); if (!b) return;
   const c = S.cams[b.dataset.id]; if (c) setSel(c, !isSel(c));
@@ -1812,6 +2000,7 @@ $('#shareon').addEventListener('change', async e => {
   loadShare();
 });
 loadShare();
+if (!OP) loadConn().then(j => { if (j && !j.has_password && VIEW !== 'conn') setView('conn'); });
 $('#selall').addEventListener('click', () => { Object.values(S.cams).forEach(c => { SEL[c.host] = true; }); LS.set('fx9sel', SEL); paintAll(); });
 $('#selnone').addEventListener('click', () => { Object.values(S.cams).forEach(c => { SEL[c.host] = false; }); LS.set('fx9sel', SEL); paintAll(); });
 $('#sortname').addEventListener('click', () => saveOrder([]));
@@ -1896,7 +2085,7 @@ def main():
     global HUB, LOOPBACK_ONLY
     ap = argparse.ArgumentParser(description="Interface web multicam pour Sony FX9")
     ap.add_argument("cameras", nargs="*", help='IP des cameras (facultatif), ex. 192.168.1.101 ou "Cam A=192.168.1.101"')
-    ap.add_argument("--user", default=os.environ.get("FX9_USER", "admin"))
+    ap.add_argument("--user", default=os.environ.get("FX9_USER"))
     ap.add_argument("--password", default=os.environ.get("FX9_PASS"))
     ap.add_argument("--scan", action="append", default=[], metavar="RESEAU",
                     help="reseau a explorer, ex. 192.168.1.0/24 (repetable). Defaut : reseau de cet ordinateur")
@@ -1909,11 +2098,14 @@ def main():
     ap.add_argument("--pin", default=os.environ.get("FX9_PIN"), help="code d'acces du chef op (4 chiffres ou plus). Defaut : tire au hasard la premiere fois puis retenu")
     ap.add_argument("--enable-control", action="store_true", help="demarrer avec le controle deja active (deconseille)")
     args = ap.parse_args()
-    if args.no_scan and not args.cameras:
+    cfg = Config()
+    if args.no_scan and not args.cameras and not cfg.cameras:
         raise SystemExit("Avec --no-scan, donne au moins une adresse de camera.")
 
-    pwd = args.password or getpass.getpass("Mot de passe des cameras (utilisateur %s) : " % args.user)
-    specs = parse_cameras(args.cameras)
+    # identifiants : ligne de commande ou variables d'environnement, sinon ceux retenus par l'onglet Connexions
+    user = args.user or cfg.user or "admin"
+    pwd = args.password or cfg.pwd or ""
+    specs = [(None, h) for h in cfg.cameras] + parse_cameras(args.cameras)
     if args.pin and len(args.pin) < 4:
         raise SystemExit("Le code d'acces doit faire au moins 4 caracteres.")
     listen = args.host
@@ -1922,7 +2114,7 @@ def main():
     LOOPBACK_ONLY = listen in ("127.0.0.1", "localhost", "::1")
 
     journal = "fx9_multicam_journal_%s.log" % time.strftime("%Y%m%d")
-    HUB = Hub(journal, Config(), args.user, pwd)
+    HUB = Hub(journal, cfg, user, pwd)
     SHARE["listening"], SHARE["on"], SHARE["port"] = (not LOOPBACK_ONLY), bool(args.share), args.port
     if SHARE["listening"]:
         HUB.config.ensure_share(args.pin)
@@ -1937,6 +2129,8 @@ def main():
     server = Server((listen, args.port), Handler)
     url = "http://127.0.0.1:%d/" % args.port
     print("FX9 Multicam")
+    if not pwd:
+        print("Mot de passe des cameras non renseigne : a saisir dans l'onglet Connexions de la page.")
     for cam in HUB.cams:
         print("  %-10s %s" % (cam.name, cam.host))
     if not args.no_scan:
