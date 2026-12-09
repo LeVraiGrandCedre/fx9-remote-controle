@@ -13,7 +13,7 @@ Installation (une fois) :
 Utilisation :
   ~/fx9env/bin/python fx9_multicam.py                  (cherche les cameras sur le reseau de l'ordinateur)
   ~/fx9env/bin/python fx9_multicam.py --scan 192.168.1.0/24
-  ~/fx9env/bin/python fx9_multicam.py 192.168.1.101   (adresse donnee a la main, sans recherche : --no-scan)
+  ~/fx9env/bin/python fx9_multicam.py 192.168.1.105   (adresse donnee a la main, sans recherche : --no-scan)
 
 Recherche des cameras : au demarrage, le programme teste le port 80 des adresses du reseau
 local puis garde celles qui se presentent comme l'interface web "Camera Control" de Sony.
@@ -151,6 +151,8 @@ CORE_KEYS = [
     "System.Battery.Active.Remain.Percentage",
     "System.Battery.Active.Remain.Voltage",
     "Storage.Media.AvailableTime",
+    "Storage.Media.AvailableSize",
+    "Storage.Media.TotalSize",
     "Output.Audio.Level",
 ]
 
@@ -1517,6 +1519,26 @@ function fmtMinutes(m){
   return Math.floor(m/60) + ' h ' + String(m % 60).padStart(2,'0');
 }
 
+// Unite supposee de Storage.Media.AvailableSize : Mo (a verifier sur une vraie FX9 avec fx9_raw.py).
+const SIZE_UNIT_TO_GO = 1 / 1000;
+function fmtGo(n){
+  const g = n * SIZE_UNIT_TO_GO;
+  return (g >= 100 ? Math.round(g) : Math.round(g * 10) / 10) + ' Go';
+}
+function fmtSpace(av, tot){
+  if (!av || typeof av !== 'object') return '-';
+  const parts = [];
+  Object.keys(av).sort().forEach(k => {
+    const a = av[k];
+    if (typeof a !== 'number' || a < 0) return;
+    const t = tot && typeof tot === 'object' ? tot[k] : null;
+    const lab = k.replace('media.', 'S');
+    if (typeof t === 'number' && t > 0 && t >= a) parts.push(lab + ' ' + fmtGo(a) + ' restants, ' + fmtGo(t - a) + ' utilises');
+    else if (a > 0) parts.push(lab + ' ' + fmtGo(a) + ' restants');
+  });
+  return parts.length ? parts.join(' | ') : '-';
+}
+
 function cardHtml(c){
   return `
   <div class="top">
@@ -1538,7 +1560,7 @@ function cardHtml(c){
     <span>Format <b data-f="scan">-</b></span><span>Gamma <b data-f="gamma">-</b></span><span>LUT <b data-f="lut">-</b></span>
     <span>Iris <b data-f="iris">-</b></span><span>EI <b data-f="ei">-</b></span><span>Gain <b data-f="db">-</b></span><span>Base <b data-f="base">-</b></span>
   </div>
-  <div class="meta"><span>Obturateur <b data-f="shutcur">-</b></span><span>Media <b data-f="media">-</b></span><span>Alim. <b data-f="power">-</b></span>
+  <div class="meta"><span>Obturateur <b data-f="shutcur">-</b></span><span>Media <b data-f="media">-</b></span><span>Espace <b data-f="space">-</b></span><span>Alim. <b data-f="power">-</b></span>
     <span class="audio" data-f="audio"><i></i><i></i><i></i><i></i></span></div>
   <div class="ctl">
     <label>ISO</label>
@@ -1655,6 +1677,7 @@ function paint(id){
   setText(el, 'base', cv(st['Camera.Gain.BaseISO.Value']) ?? '-');
   const m = st['Storage.Media.AvailableTime'];
   setText(el, 'media', m ? Object.keys(m).sort().map(k => k.replace('media.', 'S') + ' ' + fmtMinutes(m[k])).join(' | ') : '-');
+  setText(el, 'space', fmtSpace(st['Storage.Media.AvailableSize'], st['Storage.Media.TotalSize']));
   const pct = st['System.Battery.Active.Remain.Percentage'], volt = st['System.Battery.Active.Remain.Voltage'];
   setText(el, 'power', (typeof pct === 'number' && pct >= 0 ? pct + ' %' : 'secteur / DC') + (typeof volt === 'number' ? ' ' + volt.toFixed(1) + ' V' : ''));
   const lv = st['Output.Audio.Level'];
@@ -2084,7 +2107,7 @@ def parse_networks(specs):
 def main():
     global HUB, LOOPBACK_ONLY
     ap = argparse.ArgumentParser(description="Interface web multicam pour Sony FX9")
-    ap.add_argument("cameras", nargs="*", help='IP des cameras (facultatif), ex. 192.168.1.101 ou "Cam A=192.168.1.101"')
+    ap.add_argument("cameras", nargs="*", help='IP des cameras (facultatif), ex. 192.168.1.105 ou "Cam A=192.168.1.105"')
     ap.add_argument("--user", default=os.environ.get("FX9_USER"))
     ap.add_argument("--password", default=os.environ.get("FX9_PASS"))
     ap.add_argument("--scan", action="append", default=[], metavar="RESEAU",
