@@ -1519,8 +1519,8 @@ function fmtMinutes(m){
   return Math.floor(m/60) + ' h ' + String(m % 60).padStart(2,'0');
 }
 
-// Unite supposee de Storage.Media.AvailableSize : Mo (a verifier sur une vraie FX9 avec fx9_raw.py).
-const SIZE_UNIT_TO_GO = 1 / 1000;
+// Storage.Media.AvailableSize est en octets (releve sur une vraie FX9 : 160121750000 pour environ 160 Go).
+const SIZE_UNIT_TO_GO = 1e-9;
 function fmtGo(n){
   const g = n * SIZE_UNIT_TO_GO;
   return (g >= 100 ? Math.round(g) : Math.round(g * 10) / 10) + ' Go';

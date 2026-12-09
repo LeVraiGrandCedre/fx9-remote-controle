@@ -22,7 +22,7 @@ au mauvais moment peut coûter un plan. Fais d'abord des essais hors tournage.
 ## Ce qui n'est pas vérifié
 
 - Onglet "Boutons" : appui sur les boutons ASSIGN 1 à 10 envoyé à toutes les caméras (touches 1 à 9 et 0). La commande utilisée (`Button.SendKeys`, valeur `Assignable.N`) vient d'une bibliothèque publique écrite pour une autre caméra Sony qui parle le même protocole. À essayer d'abord sur une seule caméra, avec un bouton sans risque.
-- Espace disque en Go sur chaque carte (ligne "Espace", pages admin et chef op) : la valeur `Storage.Media.AvailableSize` vient de la même bibliothèque publique. Son unité est supposée en Mo, et l'espace utilisé ne s'affiche que si la caméra renvoie aussi une capacité totale (`Storage.Media.TotalSize`, clé non confirmée). Vérifier avec `python fx9_raw.py get Storage.Media.AvailableSize` sur une caméra, en comparant avec l'écran de la caméra.
+- Espace disque en Go sur chaque carte (ligne "Espace", pages admin et chef op) : `Storage.Media.AvailableSize` est en octets (relevé sur une vraie FX9). L'espace utilisé ne s'affiche que si la caméra renvoie aussi une capacité totale (`Storage.Media.TotalSize`, clé non confirmée).
 
 ## Ce qui ne fonctionne pas (retiré)
 
